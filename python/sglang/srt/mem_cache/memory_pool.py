@@ -2852,8 +2852,12 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         copy tensor contents by itself.
         """
         buffers = [*self.k_buffer, *self.v_buffer]
-        if getattr(self, "k_scale_buffer", None) is not None:
-            buffers.extend([*self.k_scale_buffer, *self.v_scale_buffer])
+        for scales in (
+            getattr(self, "k_scale_buffer", None),
+            getattr(self, "v_scale_buffer", None),
+        ):
+            if scales is not None:
+                buffers.extend(scales)
         return buffers
 
     def _init_data_ptrs_and_strides(self):
@@ -3084,6 +3088,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         v_size_bytes = get_tensor_size_bytes(self.v_buffer)
         if getattr(self, "k_scale_buffer", None) is not None:
             k_size_bytes += get_tensor_size_bytes(self.k_scale_buffer)
+        if getattr(self, "v_scale_buffer", None) is not None:
             v_size_bytes += get_tensor_size_bytes(self.v_scale_buffer)
         if getattr(self, "native_k_scale_buffer", None) is not None:
             k_size_bytes += get_tensor_size_bytes(self.native_k_scale_buffer)
@@ -3160,6 +3165,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 self.v_buffer[layer_id][chunk_indices] = v_chunk
         current_platform.synchronize()
 
+    @staticmethod
+    def _layer_scales(scale_buffers, local_layer_id: int):
+        # A side without block scales (k8v4_mx_block16 keys) stores None.
+        return None if scale_buffers is None else scale_buffers[local_layer_id]
+
     def _get_key_buffer(self, layer_id: int):
         # for internal use of referencing
         local_layer_id = layer_id - self.start_layer
@@ -3167,9 +3177,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             self.is_quantized_kv_cache
             and self.quant_method.needs_plain_kv_dequant_read()
         ):
-            return self.quant_method.dequantize_kv_tensor(
+            return self.quant_method.dequantize_key(
                 self.k_buffer[local_layer_id],
-                self.k_scale_buffer[local_layer_id],
+                self._layer_scales(self.k_scale_buffer, local_layer_id),
                 layer_id,
             )
         if self.store_dtype != self.dtype:
@@ -3191,9 +3201,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             self.is_quantized_kv_cache
             and self.quant_method.needs_plain_kv_dequant_read()
         ):
-            return self.quant_method.dequantize_kv_tensor(
+            return self.quant_method.dequantize_value(
                 self.v_buffer[local_layer_id],
-                self.v_scale_buffer[local_layer_id],
+                self._layer_scales(self.v_scale_buffer, local_layer_id),
                 layer_id,
             )
         if self.store_dtype != self.dtype:
@@ -3699,6 +3709,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 move_kv_cache_native(
                     self.k_scale_buffer, self.v_scale_buffer, tgt_loc, src_loc
                 )
+            elif getattr(self, "v_scale_buffer", None) is not None:
+                # k8v4_mx_block16: only V carries block scales.
+                tgt, src = tgt_loc.view(-1).long(), src_loc.view(-1).long()
+                for v_scale in self.v_scale_buffer:
+                    v_scale[tgt] = v_scale[src]
             self._move_native_fp4_scales(tgt_loc, src_loc)
             return
 

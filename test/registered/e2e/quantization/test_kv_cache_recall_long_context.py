@@ -1,10 +1,12 @@
-"""Exact recall of 32 key lookups at 8k and 32k context, BF16 against fp4_mx_block16 KV.
+"""Exact recall of 32 key lookups at 8k and 32k context, BF16 against FP4 value KV formats.
 
 The context is a list of random records such as k3f9a2: 48213907, and each request asks
 for the value of one key spread evenly through it. GSM8K style accuracy tests use short
 prompts, so KV cache error that grows with context length never reaches them.
 fp4_mx_block16 at 32k is an expected failure (issue 56197); it flips to an unexpected
 success, and fails this file, once the format keeps recall at long context.
+k8v4_mx_block16 stores FP8 keys beside the same fp4_mx_block16 values and must keep
+recall at both lengths.
 """
 
 import random
@@ -24,7 +26,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=340, stage="extra-a", runner_config="1-gpu-large")
 
 MODEL = "Qwen/Qwen3-4B"
 LENGTHS = (8192, 32768)
@@ -154,6 +156,16 @@ class TestKVRecallFP4MXBlock16(_KVRecallBase):
     # https://github.com/sgl-project/sglang/issues/56197: the power of two block scale
     # loses exact recall at 32k (10 of 32 on an H100).
     @unittest.expectedFailure
+    def test_recall_32k(self):
+        self.assertGreaterEqual(self.correct[32768], MIN_CORRECT)
+
+
+class TestKVRecallK8V4MXBlock16(_KVRecallBase):
+    kv_cache_dtype = "k8v4_mx_block16"
+
+    def test_recall_8k(self):
+        self.assertGreaterEqual(self.correct[8192], MIN_CORRECT)
+
     def test_recall_32k(self):
         self.assertGreaterEqual(self.correct[32768], MIN_CORRECT)
 

@@ -333,6 +333,18 @@ class KVCacheQuantMethodBase(ABC):
             f"KV cache method {self.name!r} does not support plain KV dequant reads."
         )
 
+    def dequantize_key(
+        self, k_buffer: Tensor, k_scale_buffer: Optional[Tensor], layer_id: int
+    ) -> Tensor:
+        """Plain attention read of one layer's stored keys."""
+        return self.dequantize_kv_tensor(k_buffer, k_scale_buffer, layer_id)
+
+    def dequantize_value(
+        self, v_buffer: Tensor, v_scale_buffer: Optional[Tensor], layer_id: int
+    ) -> Tensor:
+        """Plain attention read of one layer's stored values."""
+        return self.dequantize_kv_tensor(v_buffer, v_scale_buffer, layer_id)
+
     @abstractmethod
     def compute_cell_size(
         self, head_num: int, head_dim: int, num_layers: int, kv_size: int
@@ -914,6 +926,114 @@ class FP4MXBlock16KVCacheMethod(KVCacheQuantMethodBase):
         return fp4_size + scale_size + dq_size
 
 
+_E4M3_MAX = 448.0
+
+
+class K8V4MXBlock16KVCacheMethod(FP4MXBlock16KVCacheMethod):
+    """FP8 E4M3 keys with the fp4_mx_block16 value path.
+
+    Keys: one E4M3 byte per element, no per block scale; saturated at +-448.
+    Values: fp4_mx_block16 unchanged (E2M1 codes, one power of two scale per 16).
+    Reads dequantize both sides to BF16, so attention never casts Q to FP8.
+    """
+
+    name = "k8v4_mx_block16"
+
+    def create_buffers(
+        self, size: int, head_num: int, head_dim: int, layer_num: int, device: str
+    ) -> dict:
+        m = size
+        store_dtype = self.kv_storage_dtype()
+        k_buffer = [
+            torch.zeros((m, head_num, head_dim), dtype=store_dtype, device=device)
+            for _ in range(layer_num)
+        ]
+        v_buffer = [
+            torch.zeros((m, head_num, head_dim // 2), dtype=store_dtype, device=device)
+            for _ in range(layer_num)
+        ]
+        v_scale_buffer = [
+            torch.zeros(
+                (m, (head_num * head_dim) // self.SCALE_BLOCK_SIZE),
+                dtype=store_dtype,
+                device=device,
+            )
+            for _ in range(layer_num)
+        ]
+        return {
+            "k_buffer": k_buffer,
+            "v_buffer": v_buffer,
+            "k_scale_buffer": None,
+            "v_scale_buffer": v_scale_buffer,
+            "dq_k_buffer": None,
+            "dq_v_buffer": None,
+            "store_dtype": store_dtype,
+        }
+
+    @staticmethod
+    def quantize_key(cache_k: Tensor) -> Tensor:
+        """[..., D] -> uint8 E4M3 bytes; saturates instead of overflowing to NaN."""
+        clamped = cache_k.float().clamp(min=-_E4M3_MAX, max=_E4M3_MAX)
+        return clamped.to(torch.float8_e4m3fn).view(torch.uint8)
+
+    def quantize_and_store(
+        self,
+        k_buffer,
+        v_buffer,
+        k_scale_buffer,
+        v_scale_buffer,
+        loc,
+        cache_k,
+        cache_v,
+        k_scale=None,
+        v_scale=None,
+        native_k_scale_buffer=None,
+        native_v_scale_buffer=None,
+    ) -> None:
+        from sglang.srt.layers.quantization.kvfp4_tensor import (
+            FP4MXBlock16KVQuantizeUtil,
+        )
+
+        # Triton multiplies by layer.k_scale_float / v_scale_float on read.
+        if k_scale is not None:
+            cache_k = cache_k / k_scale
+        if v_scale is not None:
+            cache_v = cache_v / v_scale
+        cache_v_fp4, cache_v_sf = FP4MXBlock16KVQuantizeUtil.batched_quantize(cache_v)
+
+        k_buffer[loc] = self.quantize_key(cache_k)
+        v_buffer[loc] = cache_v_fp4
+        v_scale_buffer[loc] = cache_v_sf
+
+    def dequantize_key(
+        self, k_buffer: Tensor, k_scale_buffer: Optional[Tensor], layer_id: int
+    ) -> Tensor:
+        return k_buffer.view(torch.float8_e4m3fn).to(
+            self.plain_attention_kv_dtype() or torch.bfloat16
+        )
+
+    def dequantize_prev_kv(
+        self,
+        k_fp4: Tensor,
+        k_scales: Tensor,
+        v_fp4: Tensor,
+        v_scales: Tensor,
+        layer_id: int,
+    ) -> tuple[Tensor, Tensor]:
+        return (
+            self.dequantize_key(k_fp4, k_scales, layer_id),
+            self.dequantize_value(v_fp4, v_scales, layer_id),
+        )
+
+    def compute_cell_size(
+        self, head_num: int, head_dim: int, num_layers: int, kv_size: int
+    ) -> int:
+        k_size = head_num * head_dim
+        v_size = head_num * (head_dim // 2)
+        v_scale_size = head_num * head_dim // self.SCALE_BLOCK_SIZE
+        return (k_size + v_size + v_scale_size) * num_layers * kv_size
+
+
 # Registry: method name -> attention access rules.
 _PREFILL = KVCacheAttentionPhase.PREFILL
 _DECODE = KVCacheAttentionPhase.DECODE
@@ -933,6 +1053,7 @@ _FP4_MX_MHA_BACKENDS = frozenset(
     {"triton", "torch_native", "flex_attention", "trtllm_mha"}
 )
 _FP4_MX_PREFILL_BACKENDS = _FP4_MX_MHA_BACKENDS | frozenset({"fa4"})
+_K8V4_MX_BACKENDS = frozenset({"triton"})
 _CPU_FP8_BACKENDS = frozenset({"intel_amx"})
 
 
@@ -1009,6 +1130,10 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
         _plain(_PREFILL, _FP4_MX_PREFILL_BACKENDS, _FP4_MX_SCALE, _BF16),
         _plain(_DECODE, _FP4_MX_MHA_BACKENDS, _FP4_MX_SCALE, _BF16),
     ),
+    K8V4MXBlock16KVCacheMethod.name: (
+        _plain(_PREFILL, _K8V4_MX_BACKENDS, _FP4_MX_SCALE, _BF16),
+        _plain(_DECODE, _K8V4_MX_BACKENDS, _FP4_MX_SCALE, _BF16),
+    ),
 }
 
 
@@ -1017,6 +1142,7 @@ KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
     "cpu_fp8_e4m3": CPUFP8KVCacheMethod,
     "nvfp4": NVFP4KVCacheMethod,
     "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
+    "k8v4_mx_block16": K8V4MXBlock16KVCacheMethod,
 }
 
 

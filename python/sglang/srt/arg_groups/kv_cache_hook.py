@@ -228,13 +228,70 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def _check_k8v4_mx_block16(server_args: Any) -> None:
+    """k8v4_mx_block16 (FP8 keys, fp4_mx_block16 values) ships for the triton
+    backend on a plain MHA pool only; every other reader of the pool assumes
+    K and V share one format and is refused here."""
+    cfg = resolving_view(server_args)
+    name = "--kv-cache-dtype=k8v4_mx_block16"
+    backends = attention_backends_of(resolved_view(server_args))
+    if any(backend != "triton" for backend in backends):
+        raise ValueError(
+            f"{name} supports only the triton attention backend; got prefill="
+            f"{backends[0]!r}, decode={backends[1]!r}."
+        )
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            f"{name} does not support PD disaggregation: the KV transfer path "
+            "registers K and V data but not the value block scales."
+        )
+    if cfg.enable_hierarchical_cache:
+        raise ValueError(
+            f"{name} does not support --enable-hierarchical-cache: the host pool "
+            "assumes one dtype and width for K and V and copies no scales."
+        )
+    if cfg.enable_lmcache:
+        raise ValueError(
+            f"{name} does not support --enable-lmcache: the LMCache connector "
+            "assumes one dtype and width for K and V and copies no scales."
+        )
+    if (
+        cfg.disaggregation_decode_enable_offload_kvcache
+        or cfg.disaggregation_decode_retraction_backup == "cpu_tensor"
+    ):
+        raise ValueError(
+            f"{name} does not support CPU KV offload: get_cpu_copy copies K and V "
+            "but not the value block scales."
+        )
+    if cfg.speculative_algorithm is not None:
+        raise ValueError(
+            f"{name} does not support speculative decoding yet; got "
+            f"--speculative-algorithm={cfg.speculative_algorithm}."
+        )
+    if use_mla_backend(server_args):
+        raise ValueError(f"{name} does not support MLA models.")
+    model_config = model_config_of(server_args)
+    if model_config.is_hybrid_swa:
+        raise ValueError(
+            f"{name} does not support sliding window models: the SWA pool is "
+            "built without the KV recipe."
+        )
+    if mambaish_config(model_config) is not None:
+        raise ValueError(
+            f"{name} does not support hybrid linear attention models: the hybrid "
+            "pool is not covered by this recipe yet."
+        )
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
     cfg = resolving_view(server_args)
 
-    if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
+    if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16", "k8v4_mx_block16"):
         return
+    if cfg.kv_cache_dtype == "k8v4_mx_block16":
+        _check_k8v4_mx_block16(server_args)
 
     uses_mla = use_mla_backend(server_args)
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
@@ -1114,10 +1171,10 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "Other prefill-only workloads may be supported in a future change once "
             "their attention paths stop reading or writing the paged KV cache."
         )
-    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "k8v4_mx_block16"):
         raise ValueError(
             "--prefill-only-disable-kv-cache does not currently support "
-            "--kv-cache-dtype=nvfp4 or --kv-cache-dtype=fp4_mx_block16 because "
+            "--kv-cache-dtype=nvfp4, fp4_mx_block16 or k8v4_mx_block16 because "
             "the FP4 pool uses a separate allocation path."
         )
     if cfg.kv_cache_dtype == "mxfp8":

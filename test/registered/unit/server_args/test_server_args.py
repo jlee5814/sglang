@@ -1903,6 +1903,58 @@ class TestKV4Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speculative-ngram-max-bfs-breadth=1"):
             handle_kv4_compatibility(args)
 
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_k8v4_mx_block16_refuses_every_mixed_format_consumer(self):
+        """FP8 keys beside FP4 values: every pool reader outside the triton MHA
+        path assumes one format for K and V and must be refused at startup."""
+
+        def k8v4_args(**overrides):
+            fields = {"attention_backend": "triton", **overrides}
+            return ServerArgs(
+                model_path="dummy", kv_cache_dtype="k8v4_mx_block16", **fields
+            )
+
+        def model(*, swa=False, mla=False, hybrid=False):
+            return (
+                patch.object(kv_cache_hook, "use_mla_backend", return_value=mla),
+                patch.object(
+                    kv_cache_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(is_hybrid_swa=swa),
+                ),
+                patch.object(
+                    kv_cache_hook,
+                    "mambaish_config",
+                    return_value=object() if hybrid else None,
+                ),
+            )
+
+        refused = (
+            ({"attention_backend": "flashinfer"}, {}, "triton attention backend"),
+            ({"disaggregation_mode": "prefill"}, {}, "PD disaggregation"),
+            ({"enable_hierarchical_cache": True}, {}, "hierarchical-cache"),
+            ({"enable_lmcache": True}, {}, "lmcache"),
+            (
+                {"disaggregation_decode_retraction_backup": "cpu_tensor"},
+                {},
+                "CPU KV offload",
+            ),
+            ({"speculative_algorithm": "EAGLE"}, {}, "speculative decoding"),
+            ({}, {"mla": True}, "MLA"),
+            ({}, {"swa": True}, "sliding window"),
+            ({}, {"hybrid": True}, "hybrid linear"),
+        )
+        for fields, model_kind, message in refused:
+            with self.subTest(message=message):
+                mla, config, mamba = model(**model_kind)
+                with mla, config, mamba:
+                    with self.assertRaisesRegex(ValueError, message):
+                        handle_kv4_compatibility(k8v4_args(**fields))
+
+        mla, config, mamba = model()
+        with mla, config, mamba:
+            handle_kv4_compatibility(k8v4_args())
+
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_sm100_native_nvfp4_rejects_prefix_commit_spec_algorithms(self):
         for algorithm in ("DFLASH", "DSPARK"):
